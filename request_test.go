@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -690,6 +693,121 @@ func (suite *RequestSuite) TestCanReceiveTypeFromURL() {
 	suite.Require().NotNil(content, "Content should not be nil")
 	suite.Assert().Equal("body", string(content.Data))
 	suite.Assert().Equal("audio/mpeg", content.Type, "Type was not converted correctly")
+}
+
+func (suite *RequestSuite) TestShouldStopRetryingWhenContextAlreadyDone() {
+	for _, expired := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("expired=%t", expired), func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			expected := context.Canceled
+			if expired {
+				cancel()
+				ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				expected = context.DeadlineExceeded
+			}
+			defer cancel()
+			cancel()
+			serverURL, err := url.Parse(suite.Server.URL)
+			suite.Require().NoError(err)
+
+			start := time.Now()
+			content, err := request.Send(&request.Options{
+				Context: ctx,
+				URL:     serverURL,
+				Logger:  suite.Logger,
+			}, nil)
+			suite.Assert().ErrorIs(err, expected)
+			suite.Assert().Nil(content)
+			suite.Assert().Less(time.Since(start), time.Second)
+		})
+	}
+}
+
+func (suite *RequestSuite) TestShouldStopRetryingWhenDeadlineExpiresInFlight() {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
+		attempts.Add(1)
+		<-req.Context().Done()
+	}))
+	defer server.Close()
+	serverURL, err := url.Parse(server.URL)
+	suite.Require().NoError(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	content, err := request.Send(&request.Options{
+		Context: ctx,
+		URL:     serverURL,
+		Logger:  suite.Logger,
+	}, nil)
+	suite.Assert().ErrorIs(err, context.DeadlineExceeded)
+	suite.Assert().Nil(content)
+	suite.Assert().Equal(int32(1), attempts.Load())
+	suite.Assert().Less(time.Since(start), time.Second)
+}
+
+func (suite *RequestSuite) TestShouldStopRetryingWhenContextEndsDuringDelay() {
+	for _, test := range []struct {
+		name       string
+		status     int
+		retryAfter bool
+		dialError  error
+	}{
+		{name: "ServiceUnavailable", status: http.StatusServiceUnavailable},
+		{name: "Accepted", status: http.StatusAccepted},
+		{name: "RetryAfter", status: http.StatusTooManyRequests, retryAfter: true},
+		{name: "EOF", dialError: io.EOF},
+		{name: "ConnectionRefused", dialError: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+	} {
+		for _, canceled := range []bool{false, true} {
+			suite.Run(fmt.Sprintf("%s/canceled=%t", test.name, canceled), func() {
+				var attempts atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
+					attempts.Add(1)
+					if test.retryAfter {
+						res.Header().Set("Retry-After", "30")
+					}
+					res.WriteHeader(test.status)
+				}))
+				defer server.Close()
+				serverURL, err := url.Parse(server.URL)
+				suite.Require().NoError(err)
+				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				expected := context.DeadlineExceeded
+				if canceled {
+					cancel()
+					ctx, cancel = context.WithCancel(context.Background())
+					timer := time.AfterFunc(100*time.Millisecond, cancel)
+					defer timer.Stop()
+					expected = context.Canceled
+				}
+				defer cancel()
+				options := &request.Options{
+					Context:                   ctx,
+					URL:                       serverURL,
+					RetryableStatusCodes:      []int{test.status},
+					InterAttemptUseRetryAfter: test.retryAfter,
+					Logger:                    suite.Logger,
+				}
+				if test.dialError != nil {
+					options.Transport = &http.Transport{
+						DialContext: func(context.Context, string, string) (net.Conn, error) {
+							attempts.Add(1)
+							return nil, test.dialError
+						},
+					}
+				}
+
+				start := time.Now()
+				content, err := request.Send(options, nil)
+				suite.Assert().ErrorIs(err, expected)
+				suite.Assert().Nil(content)
+				suite.Assert().Equal(int32(1), attempts.Load())
+				suite.Assert().Less(time.Since(start), time.Second)
+			})
+		}
+	}
 }
 
 func (suite *RequestSuite) TestCanRetryReceivingRequest() {
