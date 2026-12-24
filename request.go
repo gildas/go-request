@@ -77,7 +77,7 @@ const DefaultRequestBodyLogSize = 2048
 const DefaultResponseBodyLogSize = 2048
 
 // Send sends an HTTP request
-func Send(options *Options, results interface{}) (*Content, error) {
+func Send(options *Options, results any) (*Content, error) {
 	var err error
 
 	if err = normalizeOptions(options, results); err != nil {
@@ -120,6 +120,9 @@ func Send(options *Options, results interface{}) (*Content, error) {
 	// Sending the request...
 	start := time.Now()
 	for attempt := uint(0); attempt < options.Attempts; attempt++ {
+		if err := options.Context.Err(); err != nil {
+			return nil, errors.WithStack(err)
+		}
 		log.Tracef("Attempt #%d/%d (timeout: %s)", attempt+1, options.Attempts, httpclient.Timeout)
 		req.Header.Set("X-Attempt", strconv.FormatUint(uint64(attempt+1), 10))
 		log.Tracef("Request Headers: %#v", req.Header)
@@ -128,12 +131,17 @@ func Send(options *Options, results interface{}) (*Content, error) {
 		reqDuration := time.Since(reqStart)
 		log = log.Record("duration", reqDuration/time.Millisecond)
 		if err != nil {
+			if contextErr := options.Context.Err(); contextErr != nil {
+				return nil, errors.WithStack(contextErr)
+			}
 			netErr := &net.OpError{}
 			if errors.As(err, &netErr) && (errors.Is(netErr, syscall.ECONNRESET) || errors.Is(netErr, syscall.ECONNABORTED) || errors.Is(netErr, syscall.ECONNREFUSED)) {
 				if attempt+1 < options.Attempts {
 					log.Warnf("Temporary failed to send request (duration: %s/%s), Error: %s", reqDuration, options.Timeout, err.Error()) // we don't want the stack here
 					log.Infof("Waiting for %s before trying again", options.InterAttemptDelay)
-					time.Sleep(options.InterAttemptDelay)
+					if err := waitForRetry(options.Context, options.InterAttemptDelay); err != nil {
+						return nil, errors.WithStack(err)
+					}
 					req, _ = buildRequest(log, options)
 					continue
 				}
@@ -145,7 +153,9 @@ func Send(options *Options, results interface{}) (*Content, error) {
 					if attempt+1 < options.Attempts {
 						log.Warnf("Temporary failed to send request (duration: %s/%s), Error: %s", reqDuration, options.Timeout, err.Error()) // we don't want the stack here
 						log.Infof("Waiting for %s before trying again", options.InterAttemptDelay)
-						time.Sleep(options.InterAttemptDelay)
+						if err := waitForRetry(options.Context, options.InterAttemptDelay); err != nil {
+							return nil, errors.WithStack(err)
+						}
 						req, _ = buildRequest(log, options)
 						continue
 					}
@@ -163,7 +173,11 @@ func Send(options *Options, results interface{}) (*Content, error) {
 		if res.StatusCode >= 400 {
 			log.Errorf("Response %s in %s", res.Status, reqDuration)
 			log.Debugf("Response Headers: %#v", logger.RedactHTTPHeaders(res.Header))
-			if shouldRetryAfterDelay(log, res, options, attempt, time.Since(start)) {
+			retry, err := shouldRetryAfterDelay(log, res, options, attempt, time.Since(start))
+			if err != nil {
+				return nil, errors.WithStack(err)
+			}
+			if retry {
 				req, _ = buildRequest(log, options)
 				continue
 			}
@@ -179,7 +193,11 @@ func Send(options *Options, results interface{}) (*Content, error) {
 		}
 
 		// Response is successful, but we might still need to retry (common example: 202 Accepted)
-		if shouldRetryAfterDelay(log, res, options, attempt, time.Since(start)) {
+		retry, err := shouldRetryAfterDelay(log, res, options, attempt, time.Since(start))
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		if retry {
 			req, _ = buildRequest(log, options)
 			continue
 		}
@@ -581,9 +599,9 @@ func buildRequest(log *logger.Logger, options *Options) (*http.Request, error) {
 // ShouldRetry checks if the request should be retried
 //
 // If true, it will also wait for the delay before returning
-func shouldRetryAfterDelay(log *logger.Logger, res *http.Response, options *Options, attempt uint, elapsed time.Duration) bool {
+func shouldRetryAfterDelay(log *logger.Logger, res *http.Response, options *Options, attempt uint, elapsed time.Duration) (bool, error) {
 	if !core.Contains(options.RetryableStatusCodes, res.StatusCode) || attempt >= options.Attempts {
-		return false
+		return false, nil
 	}
 	var retryAfter time.Duration
 
@@ -597,8 +615,24 @@ func shouldRetryAfterDelay(log *logger.Logger, res *http.Response, options *Opti
 		log.Debugf("Interval: %d, delay: %s, Exponential Backoff: %s", interval, options.InterAttemptDelay, retryAfter)
 	}
 	log.Infof("Waiting for %s before trying again", retryAfter)
-	time.Sleep(retryAfter)
-	return true
+	if err := waitForRetry(options.Context, retryAfter); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
 }
 
 func marshal(payload interface{}) ([]byte, error) {

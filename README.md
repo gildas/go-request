@@ -147,6 +147,8 @@ By default, upon receiving a retryable status code, `Send` will use am exponenti
 
 Connection errors like EOF, connection reset, etc. are also retried `Options.Attempts` times. The default is 5 attempts and the code waits for `Options.InterAttemptDelay` (Default: 3s).
 
+`Options.Context` is passed to HTTP requests and also controls retry delays. When `Send` detects cancellation or expiry before an attempt, after a failed HTTP request, or during a retry delay, it stops retrying and returns an error matching `context.DeadlineExceeded` or `context.Canceled`. Context errors during response-body processing are not always preserved. `Options.Timeout` applies to each attempt; these timeouts can still be retried while the caller's context remains active.
+
 You can change the delay and the backoff factor like this:
 
 ```go
